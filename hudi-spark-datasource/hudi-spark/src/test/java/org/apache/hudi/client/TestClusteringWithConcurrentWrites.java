@@ -39,6 +39,7 @@ import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.FileSystemViewStorageType;
 import org.apache.hudi.common.testutils.HoodieTestDataGenerator;
 import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieArchivalConfig;
 import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieClusteringConfig;
 import org.apache.hudi.config.HoodieCompactionConfig;
@@ -227,6 +228,65 @@ class TestClusteringWithConcurrentWrites extends SparkClientFunctionalTestHarnes
       assertTrue(commit(writer, laterUpdate));
       assertEquals(laterUpdate.applyTo(expected), snapshot());
     }
+  }
+
+  /**
+   * Archival must keep the other side in the active timeline, where the checks look for it. Here, many short writes complete while a
+   * long write or clustering is running, and archival keeps few commits.
+   */
+  @ParameterizedTest
+  @CsvSource({"CURRENT, true", "CURRENT, false", "SIX, true", "SIX, false"})
+  void testArchivalDuringLongRunningWrite(String version, boolean writerCommitsFirst) throws Exception {
+    initTable(HoodieTableType.COPY_ON_WRITE, version);
+    HoodieWriteConfig config = writeConfig(true)
+        .withMetadataConfig(HoodieMetadataConfig.newBuilder().enable(false).build())
+        .withIndexConfig(HoodieIndexConfig.newBuilder().withIndexType(HoodieIndex.IndexType.SIMPLE).build())
+        // Cleaning lets archival remove a clustering commit, but would also remove the files that a pending clustering reads
+        .withCleanConfig(HoodieCleanConfig.newBuilder().withAutoClean(!writerCommitsFirst).retainCommits(1)
+            .withFailedWritesCleaningPolicy(HoodieFailedWritesCleaningPolicy.LAZY).build())
+        .withArchivalConfig(HoodieArchivalConfig.newBuilder().archiveCommitsWith(2, 3).build()).build();
+    HoodieWriteConfig clusteringConfig = HoodieWriteConfig.newBuilder().withProps(config.getProps())
+        .withClusteringConfig(HoodieClusteringConfig.newBuilder().fromProperties(config.getProps())
+            .withClusteringPartitionSelected(DEFAULT_FIRST_PARTITION_PATH).build()).build();
+    try (SparkRDDWriteClient longWriter = getHoodieWriteClient(config); SparkRDDWriteClient shortWriter = getHoodieWriteClient(config);
+         SparkRDDWriteClient clustering = getHoodieWriteClient(clusteringConfig)) {
+      Map<String, String> expected = insert(shortWriter);
+      String clusteringInstant = null;
+      if (!writerCommitsFirst) {
+        clusteringInstant = scheduleClustering(clustering);
+        // Archival retains the last commit before the long write, and all later ones
+        expected = commitShortWrites(shortWriter, expected);
+      }
+      Change longWrite = upsert(longWriter, keysOf(DEFAULT_FIRST_PARTITION_PATH));
+      expected = commitShortWrites(shortWriter, expected);
+      if (writerCommitsFirst) {
+        clusteringInstant = scheduleClustering(clustering);
+        assertTrue(commit(longWriter, longWrite));
+        expected = commitShortWrites(shortWriter, longWrite.applyTo(expected));
+        assertArchived();
+        assertFalse(clustering.cluster(clusteringInstant).getCommitMetadata().isPresent());
+      } else {
+        assertTrue(clustering.cluster(clusteringInstant).getCommitMetadata().isPresent());
+        expected = commitShortWrites(shortWriter, expected);
+        assertArchived();
+        assertThrows(HoodieWriteConflictException.class, () -> commit(longWriter, longWrite));
+      }
+      assertEquals(expected, snapshot());
+    }
+  }
+
+  private void assertArchived() {
+    assertFalse(metaClient.getArchivedTimeline().getInstants().isEmpty());
+  }
+
+  private Map<String, String> commitShortWrites(SparkRDDWriteClient client, Map<String, String> table) {
+    Map<String, String> result = table;
+    for (int i = 0; i < 6; i++) {
+      Change change = upsert(client, keysOf(DEFAULT_SECOND_PARTITION_PATH));
+      assertTrue(commit(client, change));
+      result = change.applyTo(result);
+    }
+    return result;
   }
 
   /**

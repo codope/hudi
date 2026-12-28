@@ -467,11 +467,13 @@ public class TestHoodieTimelineArchiver extends HoodieSparkClientTestHarness {
           put(p1, CollectionUtils.createImmutableList(file1P1C0));
         }
       });
-      return commitWithMdt(commitTs, part1ToFileId, testTable, metadataWriter, true, true, isComplete);
+      // Completes before the next commit starts
+      String completionTime = TimelineUtils.formatDate(Date.from(curDateTime.minusMinutes(minutesForCommit).plusSeconds(1).toInstant()));
+      return commitWithMdt(commitTs, Option.of(completionTime), part1ToFileId, testTable, metadataWriter, true, true, isComplete);
     }
   }
 
-  private HoodieInstant commitWithMdt(String instantTime, Map<String, List<String>> partToFileId,
+  private HoodieInstant commitWithMdt(String instantTime, Option<String> completionTime, Map<String, List<String>> partToFileId,
                                       HoodieTestTable testTable, HoodieTableMetadataWriter metadataWriter,
                                       boolean addBaseFiles, boolean addLogFiles, boolean isComplete) throws Exception {
     testTable.addInflightCommit(instantTime);
@@ -502,9 +504,7 @@ public class TestHoodieTimelineArchiver extends HoodieSparkClientTestHarness {
       commitMeta = generateCommitMetadata(instantTime, partToFileIds);
       metadataWriter.performTableServices(Option.of(instantTime), true);
       metadataWriter.update(commitMeta, instantTime);
-      metaClient.getActiveTimeline().saveAsComplete(
-          INSTANT_GENERATOR.createNewInstant(State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, instantTime),
-          Option.of(commitMeta));
+      testTable.addCommit(instantTime, completionTime, Option.of(commitMeta));
     }
     metaClient = HoodieTableMetaClient.reload(metaClient);
     return INSTANT_GENERATOR.createNewInstant(
@@ -1716,11 +1716,12 @@ public class TestHoodieTimelineArchiver extends HoodieSparkClientTestHarness {
   public void testGetCommitInstantsToArchiveDuringInflightCommits() throws Exception {
     HoodieWriteConfig cfg = initTestTableAndGetWriteConfig(false, 3, 4, 2);
 
+    HoodieTestTable testTable = HoodieTestTable.of(metaClient);
     Set<String> expectedInstants = new HashSet<>();
-    // Create 3 completed commits.
+    // Create 3 completed commits, which complete before the next instant starts.
     for (int i = 0; i < 3; i++) {
       String instantTime = "100" + i;
-      HoodieTestDataGenerator.createCommitFile(basePath, instantTime, storageConf);
+      testTable.addCommit(instantTime, Option.of(instantTime + "0"), Option.of(new HoodieCommitMetadata()));
       expectedInstants.add(instantTime);
     }
     // Create an inflight file.
@@ -1730,7 +1731,7 @@ public class TestHoodieTimelineArchiver extends HoodieSparkClientTestHarness {
     // Create 3 more instants
     for (int i = 4; i < 7; i++) {
       String instantTime = "100" + i;
-      HoodieTestDataGenerator.createCommitFile(basePath, instantTime, storageConf);
+      testTable.addCommit(instantTime, Option.of(instantTime + "0"), Option.of(new HoodieCommitMetadata()));
       expectedInstants.add(instantTime);
     }
     // Create another inflight commit
@@ -1740,7 +1741,7 @@ public class TestHoodieTimelineArchiver extends HoodieSparkClientTestHarness {
     // Create 6 more instants
     for (int i = 0; i < 6; i++) {
       String instantTime = "101" + i;
-      HoodieTestDataGenerator.createCommitFile(basePath, instantTime, storageConf);
+      testTable.addCommit(instantTime, Option.of(instantTime + "0"), Option.of(new HoodieCommitMetadata()));
       expectedInstants.add(instantTime);
     }
     HoodieTimeline timeline = metaClient.reloadActiveTimeline().getWriteTimeline();

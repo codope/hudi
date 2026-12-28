@@ -58,6 +58,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -455,7 +456,19 @@ public class ClusteringUtils {
         oldestInstantToRetain = replaceOrClusterTimeline.firstInstant();
       }
     }
-    return oldestInstantToRetain;
+    return Option.fromJavaOptional(Stream.of(oldestInstantToRetain, getEarliestInstantToCheckAtCommit(activeTimeline))
+        .filter(Option::isPresent).map(Option::get).min(Comparator.comparing(HoodieInstant::requestedTime)));
+  }
+
+  /**
+   * Returns the earliest write or clustering that completed after the earliest pending one started. When a pending write commits, it
+   * looks in the active timeline for clusterings that replaced its file groups, and a pending clustering looks for writes that it has
+   * not read. The other side can have started first and taken long, so it is not enough to retain the instants after the pending one.
+   */
+  private static Option<HoodieInstant> getEarliestInstantToCheckAtCommit(HoodieActiveTimeline activeTimeline) {
+    HoodieTimeline commitsTimeline = activeTimeline.getCommitsTimeline();
+    return commitsTimeline.filterInflightsAndRequested().firstInstant().flatMap(pending ->
+        commitsTimeline.filterCompletedInstants().findInstantsModifiedAfterByCompletionTime(pending.requestedTime()).firstInstant());
   }
 
   public static Option<String> getEarliestReplacedSavepointInClean(HoodieActiveTimeline activeTimeline, HoodieCleaningPolicy cleanerPolicy,
